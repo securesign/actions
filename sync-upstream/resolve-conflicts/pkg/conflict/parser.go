@@ -29,7 +29,8 @@ func (b Block) ReEmit() string {
 }
 
 type File struct {
-	Sections []Section
+	Sections           []Section
+	strayClosingMarker bool
 }
 
 type Section struct {
@@ -80,7 +81,7 @@ func Parse(r io.Reader) (*File, error) {
 			rawBlock.WriteString(raw)
 			inOurs, inBase, inTheirs = false, false, true
 
-		case strings.HasPrefix(line, ">>>>>>> "):
+		case (inOurs || inTheirs) && strings.HasPrefix(line, ">>>>>>> "):
 			if !inTheirs {
 				return nil, errors.New("unexpected closing conflict marker")
 			}
@@ -108,6 +109,9 @@ func Parse(r io.Reader) (*File, error) {
 			theirs.WriteString(raw)
 
 		default:
+			if strings.HasPrefix(line, ">>>>>>> ") {
+				f.strayClosingMarker = true
+			}
 			current.WriteString(raw)
 		}
 	}

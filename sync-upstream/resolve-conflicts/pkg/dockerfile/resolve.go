@@ -33,6 +33,9 @@ func ExtractImageVersion(content string) string {
 var imageLineRe = regexp.MustCompile(`^([ \t]*(?:FROM[ \t]+(?:--platform=[^ \t]+[ \t]+)?|image:[ \t]+))(["']?)([a-zA-Z0-9./:_-]+)(?:@([a-zA-Z][a-zA-Z0-9+_.-]*:[a-zA-Z0-9=_-]+))?(["']?)([ \t].*)?$`)
 var imageTagRe = regexp.MustCompile(`^(v?)([0-9]+(?:\.[0-9]+)+)(-[a-zA-Z0-9_.-]+)?$`)
 
+var composeDefaultRe = regexp.MustCompile(`^([ \t]*image:[ \t]+)(["']?)\$\{([A-Za-z_][A-Za-z0-9_]*:-)([^{}\s]+)\}(["']?)([ \t].*)?$`)
+var alpineSuffixRe = regexp.MustCompile(`^-alpine([0-9]+(?:\.[0-9]+)+)$`)
+
 func Resolve(inputPath string) error {
 	result, err := conflict.ResolveFile(inputPath, func(block conflict.Block) (string, bool) {
 		return conflict.ResolveLines(block, resolveImageLine)
@@ -44,8 +47,13 @@ func Resolve(inputPath string) error {
 }
 
 func resolveImageLine(ours, theirs string) (string, bool) {
-	a := imageLineRe.FindStringSubmatch(ours)
-	b := imageLineRe.FindStringSubmatch(theirs)
+	oursLine, oursDefault := splitComposeDefault(ours)
+	theirsLine, theirsDefault := splitComposeDefault(theirs)
+	if oursDefault != theirsDefault {
+		return "", false
+	}
+	a := imageLineRe.FindStringSubmatch(oursLine)
+	b := imageLineRe.FindStringSubmatch(theirsLine)
 	if a == nil || b == nil || a[1] != b[1] || a[2] != b[2] ||
 		a[2] != a[5] || b[2] != b[5] || a[6] != b[6] ||
 		(a[4] == "") != (b[4] == "") {
@@ -57,19 +65,47 @@ func resolveImageLine(ours, theirs string) (string, bool) {
 	if oursImage != theirsImage {
 		return "", false
 	}
-	if oursTag == theirsTag {
-		return ours, true
-	}
-
-	oursVer := imageTagRe.FindStringSubmatch(oursTag)
-	theirsVer := imageTagRe.FindStringSubmatch(theirsTag)
-	if oursVer == nil || theirsVer == nil || oursVer[1] != theirsVer[1] || oursVer[3] != theirsVer[3] {
+	order, ok := compareImageTags(oursTag, theirsTag)
+	if !ok {
 		return "", false
 	}
-	if compareImageVersions(oursVer[2], theirsVer[2]) < 0 {
+	if order < 0 {
 		return theirs, true
 	}
 	return ours, true
+}
+
+func splitComposeDefault(line string) (string, string) {
+	parts := composeDefaultRe.FindStringSubmatch(line)
+	if parts == nil || parts[2] != parts[5] {
+		return line, ""
+	}
+	return parts[1] + parts[2] + parts[4] + parts[5] + parts[6], parts[3]
+}
+
+func compareImageTags(ours, theirs string) (int, bool) {
+	a := imageTagRe.FindStringSubmatch(ours)
+	b := imageTagRe.FindStringSubmatch(theirs)
+	if a == nil || b == nil || a[1] != b[1] {
+		return 0, false
+	}
+	versionOrder := compareImageVersions(a[2], b[2])
+	if a[3] == b[3] {
+		return versionOrder, versionOrder != 0
+	}
+	oursAlpine := alpineSuffixRe.FindStringSubmatch(a[3])
+	theirsAlpine := alpineSuffixRe.FindStringSubmatch(b[3])
+	if oursAlpine == nil || theirsAlpine == nil {
+		return 0, false
+	}
+	alpineOrder := compareImageVersions(oursAlpine[1], theirsAlpine[1])
+	if versionOrder*alpineOrder < 0 {
+		return 0, false
+	}
+	if versionOrder == 0 {
+		return alpineOrder, alpineOrder != 0
+	}
+	return versionOrder, true
 }
 
 func splitImageTag(ref string) (image, tag string) {

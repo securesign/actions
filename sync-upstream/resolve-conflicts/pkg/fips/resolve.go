@@ -1,11 +1,14 @@
 package fips
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/conflict"
 	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/gitutil"
+	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/workflow"
 )
 
 const Marker = "RHTAS FIPS - DO NOT REMOVE"
@@ -21,12 +24,15 @@ func ResolveAll() (resolved, partiallyResolved, failed []string, err error) {
 	}
 	for _, f := range files {
 		hasFIPS, fullyResolved, resolveErr := Resolve(f)
-		if !hasFIPS {
-			continue
-		}
 		if resolveErr != nil {
+			if errors.Is(resolveErr, os.ErrNotExist) {
+				continue
+			}
 			fmt.Printf("  SKIP %s (fips: %v)\n", f, resolveErr)
 			failed = append(failed, f)
+			continue
+		}
+		if !hasFIPS {
 			continue
 		}
 		if fullyResolved {
@@ -48,7 +54,11 @@ func ResolveAll() (resolved, partiallyResolved, failed []string, err error) {
 // Resolve processes a single file. It returns whether the file contained FIPS
 // conflicts and whether all conflicts were resolved.
 func Resolve(path string) (hasFIPS, fullyResolved bool, err error) {
-	result, err := conflict.ResolveFile(path, func(block conflict.Block) (string, bool) {
+	resolveFile := conflict.ResolveFile
+	if workflow.IsMatch(path) {
+		resolveFile = conflict.ResolveFileWithStrictMarkers
+	}
+	result, err := resolveFile(path, func(block conflict.Block) (string, bool) {
 		return block.Theirs, IsFIPSConflict(block)
 	})
 	return result.Resolved > 0, result.Resolved > 0 && result.Remaining == 0 && err == nil, err

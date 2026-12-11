@@ -98,6 +98,17 @@ resolve_fips() {
     echo "::endgroup::"
 }
 
+matches_take_side_pattern() {
+    local path="$1" pattern
+    while IFS= read -r pattern; do
+        [[ -z "${pattern}" ]] && continue
+        if grep -Eq -- "${pattern}" <<< "${path}"; then
+            return 0
+        fi
+    done <<< "${TAKE_UPSTREAM_PATTERNS}"$'\n'"${TAKE_DOWNSTREAM_PATTERNS}"
+    return 1
+}
+
 resolve_image_versions() {
     echo "::group::Resolving image version conflicts"
     local conflicts
@@ -110,6 +121,9 @@ resolve_image_versions() {
 
     while IFS= read -r f; do
         [[ -z "${f}" ]] && continue
+        if grep -qiE '(^|/)(docker-compose|compose\..*ya?ml$)' <<< "${f}" && matches_take_side_pattern "${f}"; then
+            continue
+        fi
         if ! "${RESOLVE}" dockerfile --file "${f}"; then
             info "Cannot auto-resolve ${f} — will remain as conflict"
             continue

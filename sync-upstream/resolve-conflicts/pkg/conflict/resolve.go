@@ -26,14 +26,41 @@ func (r Result) UnresolvedError(pattern string) error {
 
 // ResolveFile writes recognized blocks and copies all other bytes unchanged.
 func ResolveFile(path string, resolve func(Block) (string, bool)) (Result, error) {
-	file, err := os.Open(path)
+	return resolveFile(path, resolve, false)
+}
+
+func ResolveFileWithStrictMarkers(path string, resolve func(Block) (string, bool)) (Result, error) {
+	return resolveFile(path, resolve, true)
+}
+
+func resolveFile(path string, resolve func(Block) (string, bool), rejectStrayClosingMarker bool) (Result, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return Result{}, fmt.Errorf("checking file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return Result{}, fmt.Errorf("not a regular file: %s", path)
+	}
+
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return Result{}, fmt.Errorf("opening file: %w", err)
 	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return Result{}, fmt.Errorf("checking open file: %w", err)
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return Result{}, fmt.Errorf("file changed while opening: %s", path)
+	}
 	parsed, err := Parse(file)
-	file.Close()
 	if err != nil {
 		return Result{}, fmt.Errorf("parsing conflicts: %w", err)
+	}
+
+	if rejectStrayClosingMarker && parsed.strayClosingMarker {
+		return Result{}, errors.New("unexpected closing conflict marker")
 	}
 
 	var result Result
@@ -59,8 +86,11 @@ func ResolveFile(path string, resolve func(Block) (string, bool)) (Result, error
 		}
 	}
 	if result.Resolved > 0 {
-		if err := os.WriteFile(path, []byte(output.String()), 0644); err != nil {
+		if _, err := file.WriteAt([]byte(output.String()), 0); err != nil {
 			return result, fmt.Errorf("writing file: %w", err)
+		}
+		if err := file.Truncate(int64(output.Len())); err != nil {
+			return result, fmt.Errorf("truncating file: %w", err)
 		}
 	}
 	return result, nil
@@ -74,7 +104,7 @@ func ResolveLines(block Block, choose func(ours, theirs string) (string, bool)) 
 	}
 	matched := false
 	for i, line := range ours {
-		if line == theirs[i] && strings.TrimSpace(line) == "" {
+		if line == theirs[i] {
 			continue
 		}
 		chosen, ok := choose(line, theirs[i])

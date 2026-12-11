@@ -41,15 +41,19 @@ func resolveActionBump(block conflict.Block) (string, bool) {
 		if a == nil || b == nil || a[1] != b[1] || a[2] != b[2] {
 			return "", false
 		}
-		if semver.Compare(a[3], b[3]) < 0 {
+		switch comparison := semver.Compare(a[3], b[3]); {
+		case comparison < 0:
 			return theirs, true
+		case comparison > 0:
+			return ours, true
+		default:
+			return "", false
 		}
-		return ours, true
 	})
 }
 
 func Resolve(inputPath string) error {
-	result, err := conflict.ResolveFile(inputPath, resolveActionBump)
+	result, err := conflict.ResolveFileWithStrictMarkers(inputPath, resolveActionBump)
 	if err != nil {
 		return err
 	}
