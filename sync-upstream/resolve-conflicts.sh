@@ -101,7 +101,7 @@ resolve_fips() {
 resolve_image_versions() {
     echo "::group::Resolving image version conflicts"
     local conflicts
-    conflicts=$(get_conflicting_files | grep -iE '(^|/)(Dockerfile|docker-compose)' || true)
+    conflicts=$(get_conflicting_files | grep -iE '(^|/)(Dockerfile|docker-compose|compose\..*ya?ml$)' || true)
     if [[ -z "${conflicts}" ]]; then
         info "No image version conflicts"
         echo "::endgroup::"

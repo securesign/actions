@@ -1,10 +1,13 @@
 package dockerfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/conflict"
 )
 
 func TestExtractImageVersion(t *testing.T) {
@@ -170,29 +173,36 @@ FROM gcr.io/distroless/static-debian12@sha256:bbb222
 	}
 }
 
-func TestResolveMixedSemverShaConflict(t *testing.T) {
-	input := `<<<<<<< HEAD
-FROM golang:1.26.3@sha256:aaa AS builder
-=======
-FROM gcr.io/distroless/static@sha256:bbb
->>>>>>> origin/main
-FROM ubuntu:22.04
-`
-	dir := t.TempDir()
-	file := filepath.Join(dir, "Dockerfile")
-	os.WriteFile(file, []byte(input), 0644)
-
-	err := Resolve(file)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-
-	got, _ := os.ReadFile(file)
-	if strings.Contains(string(got), "<<<<<<<") {
-		t.Error("conflict markers remain")
-	}
-	if !strings.Contains(string(got), "1.26.3") {
-		t.Error("expected ours (upstream) to be chosen when theirs has no version")
+func TestResolvePartialImageConflicts(t *testing.T) {
+	for _, tt := range []struct {
+		name, ours, theirs, unknownOurs, unknownTheirs string
+	}{
+		{"Dockerfile", "FROM ubuntu:22.04 AS base", "FROM ubuntu:22.10 AS base", "FROM alpine:3.19 AS tools", "FROM busybox:1.37 AS tools"},
+		{"compose.yaml", "    image: 'registry.example:5000/team/nginx:1.29.4'", "    image: 'registry.example:5000/team/nginx:1.31.1'", "    restart: always", "    restart: on-failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if !IsMatch(tt.name) {
+				t.Fatal("file is not recognized")
+			}
+			block := func(ours, theirs string) string {
+				return "<<<<<<< HEAD\n" + ours + "\n=======\n" + theirs + "\n>>>>>>> origin/main\n"
+			}
+			unknown := block(tt.unknownOurs+"\n", tt.unknownTheirs)
+			file := filepath.Join(t.TempDir(), tt.name)
+			if err := os.WriteFile(file, []byte(block(tt.ours, tt.theirs)+"\n"+unknown), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := Resolve(file); !errors.Is(err, conflict.ErrPartial) {
+				t.Fatalf("Resolve: got %v, want a partial result", err)
+			}
+			got, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := tt.theirs + "\n\n" + unknown; string(got) != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
 	}
 }
 

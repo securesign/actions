@@ -2,14 +2,15 @@ package conflict
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"strings"
 )
 
 type Block struct {
-	Ours       string
-	Theirs     string
-	OursLabel  string
+	Ours        string
+	Theirs      string
+	OursLabel   string
 	TheirsLabel string
 }
 
@@ -34,75 +35,104 @@ type File struct {
 type Section struct {
 	Text     string
 	Conflict *Block
+	raw      string
+	ending   string
 }
 
 func Parse(r io.Reader) (*File, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, bufio.MaxScanTokenSize), 1024*1024)
+	scanner.Split(scanRawLines)
 	var f File
-	var current strings.Builder
-	var ours, theirs strings.Builder
-	var oursLabel, theirsLabel string
-	inOurs, inTheirs := false, false
-	currentHasLines := false
+	var current, rawBlock, ours, theirs strings.Builder
+	var oursLabel string
+	inOurs, inBase, inTheirs := false, false, false
 
 	for scanner.Scan() {
-		line := scanner.Text()
+		raw := scanner.Text()
+		line := strings.TrimSuffix(strings.TrimSuffix(raw, "\n"), "\r")
 
 		switch {
 		case strings.HasPrefix(line, "<<<<<<< "):
-			f.Sections = append(f.Sections, Section{Text: current.String()})
+			if inOurs || inTheirs {
+				return nil, errors.New("nested conflict markers")
+			}
+			f.Sections = append(f.Sections, Section{Text: normalizedText(current.String()), raw: current.String()})
 			current.Reset()
-			currentHasLines = false
+			rawBlock.Reset()
+			rawBlock.WriteString(raw)
 			ours.Reset()
 			theirs.Reset()
 			oursLabel = strings.TrimPrefix(line, "<<<<<<< ")
-			inOurs = true
-			inTheirs = false
+			inOurs, inBase, inTheirs = true, false, false
 
-		case line == "=======" && inOurs:
-			inOurs = false
-			inTheirs = true
+		case strings.HasPrefix(line, "||||||| ") && (inOurs || inTheirs):
+			if inBase || inTheirs {
+				return nil, errors.New("unexpected conflict base marker")
+			}
+			rawBlock.WriteString(raw)
+			inBase = true
 
-		case strings.HasPrefix(line, ">>>>>>> ") && inTheirs:
-			theirsLabel = strings.TrimPrefix(line, ">>>>>>> ")
+		case line == "=======" && (inOurs || inTheirs):
+			if inTheirs {
+				return nil, errors.New("duplicate conflict separator")
+			}
+			rawBlock.WriteString(raw)
+			inOurs, inBase, inTheirs = false, false, true
+
+		case strings.HasPrefix(line, ">>>>>>> "):
+			if !inTheirs {
+				return nil, errors.New("unexpected closing conflict marker")
+			}
+			rawBlock.WriteString(raw)
 			f.Sections = append(f.Sections, Section{
+				raw:    rawBlock.String(),
+				ending: strings.TrimPrefix(raw, line),
 				Conflict: &Block{
-					Ours:        ours.String(),
-					Theirs:      theirs.String(),
+					Ours:        normalizedText(ours.String()),
+					Theirs:      normalizedText(theirs.String()),
 					OursLabel:   oursLabel,
-					TheirsLabel: theirsLabel,
+					TheirsLabel: strings.TrimPrefix(line, ">>>>>>> "),
 				},
 			})
-			inOurs = false
 			inTheirs = false
 
 		case inOurs:
-			if ours.Len() > 0 {
-				ours.WriteByte('\n')
+			rawBlock.WriteString(raw)
+			if !inBase {
+				ours.WriteString(raw)
 			}
-			ours.WriteString(line)
 
 		case inTheirs:
-			if theirs.Len() > 0 {
-				theirs.WriteByte('\n')
-			}
-			theirs.WriteString(line)
+			rawBlock.WriteString(raw)
+			theirs.WriteString(raw)
 
 		default:
-			if currentHasLines {
-				current.WriteByte('\n')
-			}
-			current.WriteString(line)
-			currentHasLines = true
+			current.WriteString(raw)
 		}
 	}
-
-	if currentHasLines {
-		f.Sections = append(f.Sections, Section{Text: current.String()})
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
+	if inOurs || inTheirs {
+		return nil, errors.New("incomplete conflict markers")
+	}
+	if current.Len() > 0 {
+		f.Sections = append(f.Sections, Section{Text: normalizedText(current.String()), raw: current.String()})
+	}
+	return &f, nil
+}
 
-	return &f, scanner.Err()
+func scanRawLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	n, _, err := bufio.ScanLines(data, atEOF)
+	if n == 0 || err != nil {
+		return n, nil, err
+	}
+	return n, data[:n], nil
+}
+
+func normalizedText(raw string) string {
+	return strings.TrimSuffix(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 }
 
 func (f *File) HasConflicts() bool {

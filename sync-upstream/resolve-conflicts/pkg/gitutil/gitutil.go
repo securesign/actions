@@ -1,10 +1,13 @@
 package gitutil
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/conflict"
 )
 
 func ConflictingFiles() ([]string, error) {
@@ -42,4 +45,33 @@ func Add(path string) error {
 		return fmt.Errorf("git add %s: %w", path, err)
 	}
 	return nil
+}
+
+func ResolveConflicts(kind string, matches func(string) bool, resolve func(string) error) (resolved, failed []string, err error) {
+	files, err := ConflictingFiles()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, path := range files {
+		if !matches(path) {
+			continue
+		}
+		if err := resolve(path); err != nil {
+			status := "SKIP"
+			if errors.Is(err, conflict.ErrPartial) {
+				status = "PARTIAL"
+			}
+			fmt.Printf("  %-7s %s (%s: %v)\n", status, path, kind, err)
+			failed = append(failed, path)
+			continue
+		}
+		if err := Add(path); err != nil {
+			fmt.Printf("  WARN %s: %v\n", path, err)
+			failed = append(failed, path)
+			continue
+		}
+		fmt.Printf("  OK   %s (%s)\n", path, kind)
+		resolved = append(resolved, path)
+	}
+	return
 }

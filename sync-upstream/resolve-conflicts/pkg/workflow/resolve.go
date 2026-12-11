@@ -1,8 +1,6 @@
 package workflow
 
 import (
-	"fmt"
-	"os"
 	"regexp"
 	"strings"
 
@@ -11,10 +9,9 @@ import (
 	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/semver"
 )
 
-var (
-	usesRe    = regexp.MustCompile(`uses:\s+\S+`)
-	versionRe = regexp.MustCompile(`#\s*v([0-9]+\.[0-9]+(?:\.[0-9]+)?)`)
-)
+var usesRe = regexp.MustCompile(`^([ \t]*(?:-[ \t]*)?uses:[ \t]+)([^@\s]+)@[^\s#]+[ \t]+#[ \t]*v([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:[ \t].*)?$`)
+
+var ErrPartial = conflict.ErrPartial
 
 func IsMatch(path string) bool {
 	return strings.HasPrefix(path, ".github/workflows/") &&
@@ -22,89 +19,39 @@ func IsMatch(path string) bool {
 }
 
 func ResolveAll() (resolved, failed []string, err error) {
-	files, err := gitutil.ConflictingFiles()
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, f := range files {
-		if !IsMatch(f) {
-			continue
-		}
-		if err := Resolve(f); err != nil {
-			fmt.Printf("  SKIP %s (workflow: %v)\n", f, err)
-			failed = append(failed, f)
-		} else {
-			fmt.Printf("  OK   %s (workflow)\n", f)
-			if err := gitutil.Add(f); err != nil {
-				fmt.Printf("  WARN %s: %v\n", f, err)
-			}
-			resolved = append(resolved, f)
-		}
-	}
-	return
+	return gitutil.ResolveConflicts("workflow", IsMatch, Resolve)
 }
 
 func IsActionBump(block conflict.Block) bool {
-	for _, side := range []string{block.Ours, block.Theirs} {
-		for _, line := range strings.Split(side, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			if !usesRe.MatchString(line) {
-				return false
-			}
-		}
-	}
-	return true
+	_, ok := resolveActionBump(block)
+	return ok
 }
 
 func ResolveActionBump(block conflict.Block) string {
-	oursVer := extractVersion(block.Ours)
-	theirsVer := extractVersion(block.Theirs)
-
-	if oursVer == "" || theirsVer == "" {
-		return block.Ours
+	if resolved, ok := resolveActionBump(block); ok {
+		return resolved
 	}
+	return block.Ours
+}
 
-	if semver.Compare(oursVer, theirsVer) >= 0 {
-		return block.Ours
-	}
-	return block.Theirs
+func resolveActionBump(block conflict.Block) (string, bool) {
+	return conflict.ResolveLines(block, func(ours, theirs string) (string, bool) {
+		a := usesRe.FindStringSubmatch(ours)
+		b := usesRe.FindStringSubmatch(theirs)
+		if a == nil || b == nil || a[1] != b[1] || a[2] != b[2] {
+			return "", false
+		}
+		if semver.Compare(a[3], b[3]) < 0 {
+			return theirs, true
+		}
+		return ours, true
+	})
 }
 
 func Resolve(inputPath string) error {
-	data, err := os.ReadFile(inputPath)
+	result, err := conflict.ResolveFile(inputPath, resolveActionBump)
 	if err != nil {
-		return fmt.Errorf("reading file: %w", err)
+		return err
 	}
-
-	f, err := conflict.Parse(strings.NewReader(string(data)))
-	if err != nil {
-		return fmt.Errorf("parsing conflicts: %w", err)
-	}
-
-	if !f.HasConflicts() {
-		return nil
-	}
-
-	for _, block := range f.Conflicts() {
-		if !IsActionBump(block) {
-			return fmt.Errorf("non-action-bump conflict found, cannot auto-resolve")
-		}
-		if extractVersion(block.Ours) == "" || extractVersion(block.Theirs) == "" {
-			return fmt.Errorf("cannot extract action version from conflict block, resolve manually")
-		}
-	}
-
-	resolved := f.Render(ResolveActionBump)
-	return os.WriteFile(inputPath, []byte(resolved), 0644)
-}
-
-func extractVersion(s string) string {
-	m := versionRe.FindStringSubmatch(s)
-	if m == nil {
-		return ""
-	}
-	return m[1]
+	return result.UnresolvedError("action bump")
 }

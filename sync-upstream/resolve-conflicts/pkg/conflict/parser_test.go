@@ -1,6 +1,8 @@
 package conflict
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -178,5 +180,28 @@ func TestNoConflicts(t *testing.T) {
 	}
 	if f.HasConflicts() {
 		t.Error("expected no conflicts")
+	}
+}
+
+func TestResolveFilePreservesSkippedBytes(t *testing.T) {
+	known := "<<<<<<< HEAD\r\nkeep-ours\r\n||||||| base\r\noriginal\r\n=======\r\nkeep-theirs\r\n>>>>>>> main\r\n"
+	skipped := "<<<<<<< HEAD\r\n\r\nmanual-ours\r\n=======\r\nmanual-theirs\r\n\r\n>>>>>>> main\r\n"
+	input := "\r\nbefore\r\n" + known + "\r\n" + skipped + "tail without newline"
+	path := filepath.Join(t.TempDir(), "conflicted")
+	if err := os.WriteFile(path, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := ResolveFile(path, func(b Block) (string, bool) {
+		return b.Theirs, b.Ours == "keep-ours"
+	})
+	if err != nil || result != (Result{Resolved: 1, Remaining: 1}) {
+		t.Fatalf("ResolveFile: got %+v, %v", result, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "\r\nbefore\r\nkeep-theirs\r\n\r\n" + skipped + "tail without newline"; string(got) != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
