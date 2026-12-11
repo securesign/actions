@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/dockerfile"
 	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/fips"
@@ -54,6 +55,12 @@ func Run(args []string) {
 }
 
 func printResult(name string, resolved, failed []string) {
+	seen := make(map[string]bool, len(failed))
+	failed = slices.DeleteFunc(failed, func(path string) bool {
+		duplicate := seen[path]
+		seen[path] = true
+		return duplicate
+	})
 	fmt.Printf("\n[%s] Resolved: %d, Failed: %d\n", name, len(resolved), len(failed))
 	if len(failed) > 0 {
 		fmt.Println("Failed (resolve manually):")

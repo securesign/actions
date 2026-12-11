@@ -1,6 +1,8 @@
 package conflict
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -178,5 +180,54 @@ func TestNoConflicts(t *testing.T) {
 	}
 	if f.HasConflicts() {
 		t.Error("expected no conflicts")
+	}
+}
+
+func TestResolveFilePreservesSkippedBytes(t *testing.T) {
+	known := "<<<<<<< HEAD\r\nkeep-ours\r\n||||||| base\r\noriginal\r\n=======\r\nkeep-theirs\r\n>>>>>>> main\r\n"
+	skipped := "<<<<<<< HEAD\r\n\r\nmanual-ours\r\n=======\r\nmanual-theirs\r\n\r\n>>>>>>> main\r\n"
+	input := "\r\nbefore\r\n>>>>>>> literal\r\n" + known + "\r\n" + skipped + "tail without newline"
+	path := filepath.Join(t.TempDir(), "conflicted")
+	if err := os.WriteFile(path, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := ResolveFile(path, func(b Block) (string, bool) {
+		return b.Theirs, b.Ours == "keep-ours"
+	})
+	if err != nil || result != (Result{Resolved: 1, Remaining: 1}) {
+		t.Fatalf("ResolveFile: got %+v, %v", result, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "\r\nbefore\r\n>>>>>>> literal\r\nkeep-theirs\r\n\r\n" + skipped + "tail without newline"; string(got) != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestResolveFileRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	link := filepath.Join(dir, "link.txt")
+	if err := os.WriteFile(target, []byte("ordinary content\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
+	}
+	_, err := ResolveFile(link, func(Block) (string, bool) {
+		t.Fatal("resolver callback ran for a symlink")
+		return "", false
+	})
+	if err == nil {
+		t.Fatal("expected the symlink to be rejected")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "ordinary content\n" {
+		t.Fatalf("target changed: %q, %v", got, err)
+	}
+	if got, err := os.Readlink(link); err != nil || got != target {
+		t.Fatalf("link changed: %q, %v", got, err)
 	}
 }

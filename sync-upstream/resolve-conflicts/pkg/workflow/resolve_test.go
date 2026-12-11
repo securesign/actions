@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,5 +122,103 @@ func TestResolveFileNonActionConflict(t *testing.T) {
 	err := Resolve(file)
 	if err == nil {
 		t.Error("expected error for non-action conflict")
+	}
+}
+
+func TestPartialResolutionPreservesUnknownConflicts(t *testing.T) {
+	action := "<<<<<<< HEAD\n      - uses: actions/setup-go@aaa # v6.4.0\n=======\n      - uses: actions/setup-go@bbb # v6.3.0\n>>>>>>> origin/main\n"
+	unknown := "<<<<<<< HEAD\n\n      run: echo hello\n\n=======\n      run: echo world\n\n>>>>>>> origin/main\n"
+	unversioned := "<<<<<<< HEAD\n      - uses: actions/checkout@abc\n=======\n      - uses: actions/checkout@def\n>>>>>>> origin/main\n"
+	tied := "<<<<<<< HEAD\n      - uses: actions/setup-go@abc # v6.4.0\n=======\n      - uses: actions/setup-go@def # v6.4.0\n>>>>>>> origin/main\n"
+	input := "before\n\n" + unknown + action + unversioned + tied + "after\n"
+	want := "before\n\n" + unknown + "      - uses: actions/setup-go@aaa # v6.4.0\n" + unversioned + tied + "after\n"
+	file := filepath.Join(t.TempDir(), "workflow.yml")
+	if err := os.WriteFile(file, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(file); !errors.Is(err, ErrPartial) {
+		t.Fatalf("got %v, want partial result", err)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestResolveAdjacentActionBumps(t *testing.T) {
+	input := "<<<<<<< HEAD\r\n" +
+		"      - uses: actions/checkout@aaa # v4.2.1\r\n" +
+		"      # shared context\r\n" +
+		"      - uses: actions/setup-go@bbb # v6.4.0\r\n" +
+		"=======\r\n" +
+		"      - uses: actions/checkout@ccc # v4.2.2 (pinned for compatibility)\r\n" +
+		"      # shared context\r\n" +
+		"      - uses: actions/setup-go@ddd # v6.3.0\r\n" +
+		">>>>>>> origin/main\r\n"
+	want := "      - uses: actions/checkout@ccc # v4.2.2 (pinned for compatibility)\r\n" +
+		"      # shared context\r\n" +
+		"      - uses: actions/setup-go@bbb # v6.4.0\r\n"
+	file := filepath.Join(t.TempDir(), "workflow.yml")
+	if err := os.WriteFile(file, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(file); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestResolveRejectsMalformedWithoutWriting(t *testing.T) {
+	input := "<<<<<<< HEAD\n- uses: actions/setup-go@aaa # v6.4.0\n=======\n- uses: actions/setup-go@bbb # v6.3.0\n>>>>>>> origin/main\n<<<<<<< HEAD\nincomplete\n"
+	file := filepath.Join(t.TempDir(), "workflow.yml")
+	if err := os.WriteFile(file, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(file); err == nil {
+		t.Fatal("expected malformed conflict error")
+	}
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != input {
+		t.Errorf("file changed: %q", got)
+	}
+}
+
+func TestIsActionBumpRejectsDifferentActions(t *testing.T) {
+	for _, block := range []conflict.Block{
+		{Ours: "- uses: actions/checkout@aaa # v4.0.0", Theirs: "- uses: actions/setup-go@bbb # v6.0.0"},
+		{Ours: "- uses: actions/checkout@aaa # v4.0.0\n- uses: actions/setup-go@ccc # v5.0.0", Theirs: "- uses: actions/checkout@bbb # v5.0.0"},
+	} {
+		if IsActionBump(block) {
+			t.Errorf("unsafe conflict accepted: %+v", block)
+		}
+	}
+}
+
+func TestResolveFileRejectsStrayClosingMarker(t *testing.T) {
+	input := "name: CI\n>>>>>>> stale\n<<<<<<< HEAD\n" +
+		"      - uses: actions/checkout@aaa # v4.2.1\n=======\n" +
+		"      - uses: actions/checkout@bbb # v4.2.2\n>>>>>>> incoming\n"
+	file := filepath.Join(t.TempDir(), "workflow.yml")
+	if err := os.WriteFile(file, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(file); err == nil || !strings.Contains(err.Error(), "unexpected closing conflict marker") {
+		t.Fatalf("unexpected result: %v", err)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil || string(got) != input {
+		t.Fatalf("file changed: %q, %v", got, err)
 	}
 }

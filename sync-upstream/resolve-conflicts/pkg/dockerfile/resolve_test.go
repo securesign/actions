@@ -1,10 +1,13 @@
 package dockerfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/securesign/actions/sync-upstream/resolve-conflicts/pkg/conflict"
 )
 
 func TestExtractImageVersion(t *testing.T) {
@@ -145,54 +148,59 @@ func TestResolveComposeImageConflict(t *testing.T) {
 	}
 }
 
-func TestResolveShaOnlyConflict(t *testing.T) {
+func TestResolveLeavesDigestOnlyConflict(t *testing.T) {
 	input := `<<<<<<< HEAD
 FROM gcr.io/distroless/static-debian12@sha256:aaa111
 =======
 FROM gcr.io/distroless/static-debian12@sha256:bbb222
 >>>>>>> origin/main
 `
-	dir := t.TempDir()
-	file := filepath.Join(dir, "Dockerfile")
-	os.WriteFile(file, []byte(input), 0644)
-
-	err := Resolve(file)
+	file := filepath.Join(t.TempDir(), "Dockerfile")
+	if err := os.WriteFile(file, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(file); err == nil {
+		t.Fatal("expected the digest-only conflict to remain")
+	}
+	got, err := os.ReadFile(file)
 	if err != nil {
-		t.Fatalf("Resolve: %v", err)
+		t.Fatal(err)
 	}
-
-	got, _ := os.ReadFile(file)
-	if strings.Contains(string(got), "<<<<<<<") {
-		t.Error("conflict markers remain")
-	}
-	if !strings.Contains(string(got), "sha256:aaa111") {
-		t.Error("expected ours (upstream) to be chosen for sha-only conflict")
+	if string(got) != input {
+		t.Fatalf("file changed: %q", got)
 	}
 }
 
-func TestResolveMixedSemverShaConflict(t *testing.T) {
-	input := `<<<<<<< HEAD
-FROM golang:1.26.3@sha256:aaa AS builder
-=======
-FROM gcr.io/distroless/static@sha256:bbb
->>>>>>> origin/main
-FROM ubuntu:22.04
-`
-	dir := t.TempDir()
-	file := filepath.Join(dir, "Dockerfile")
-	os.WriteFile(file, []byte(input), 0644)
-
-	err := Resolve(file)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-
-	got, _ := os.ReadFile(file)
-	if strings.Contains(string(got), "<<<<<<<") {
-		t.Error("conflict markers remain")
-	}
-	if !strings.Contains(string(got), "1.26.3") {
-		t.Error("expected ours (upstream) to be chosen when theirs has no version")
+func TestResolvePartialImageConflicts(t *testing.T) {
+	for _, tt := range []struct {
+		name, ours, theirs, unknownOurs, unknownTheirs string
+	}{
+		{"Dockerfile", "FROM ubuntu:22.04 AS base", "FROM ubuntu:22.10 AS base", "FROM alpine:3.19 AS tools", "FROM busybox:1.37 AS tools"},
+		{"compose.yaml", "    image: 'registry.example:5000/team/nginx:1.29.4'", "    image: 'registry.example:5000/team/nginx:1.31.1'", "    restart: always", "    restart: on-failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if !IsMatch(tt.name) {
+				t.Fatal("file is not recognized")
+			}
+			block := func(ours, theirs string) string {
+				return "<<<<<<< HEAD\n" + ours + "\n=======\n" + theirs + "\n>>>>>>> origin/main\n"
+			}
+			unknown := block(tt.unknownOurs+"\n", tt.unknownTheirs)
+			file := filepath.Join(t.TempDir(), tt.name)
+			if err := os.WriteFile(file, []byte(block(tt.ours, tt.theirs)+"\n"+unknown), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := Resolve(file); !errors.Is(err, conflict.ErrPartial) {
+				t.Fatalf("Resolve: got %v, want a partial result", err)
+			}
+			got, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := tt.theirs + "\n\n" + unknown; string(got) != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -210,5 +218,28 @@ RUN echo world
 	err := Resolve(file)
 	if err == nil {
 		t.Error("expected error for non-image conflict")
+	}
+}
+
+func TestResolveImageTagVariants(t *testing.T) {
+	for _, tt := range []struct {
+		name, ours, theirs string
+		resolved           bool
+	}{
+		{"Compose fallback", "image: ${MYSQLD_IMAGE:-mysql:8.0}", "image: ${MYSQLD_IMAGE:-mysql:8.4}", true},
+		{"different Compose variable", "image: ${MYSQLD_IMAGE:-mysql:8.0}", "image: ${DATABASE_IMAGE:-mysql:8.4}", false},
+		{"different Compose operator", "image: ${MYSQLD_IMAGE:-mysql:8.0}", "image: ${MYSQLD_IMAGE-mysql:8.4}", false},
+		{"different Compose image", "image: ${MYSQLD_IMAGE:-mysql:8.0}", "image: ${MYSQLD_IMAGE:-mariadb:11.4}", false},
+		{"Valkey and Alpine both newer", "image: valkey:9.1.1-alpine3.24", "image: valkey:9.1.2-alpine3.25", true},
+		{"Alpine alone newer", "image: valkey:9.1.1-alpine3.24", "image: valkey:9.1.1-alpine3.25", true},
+		{"one component would downgrade", "image: valkey:9.1.1-alpine3.25", "image: valkey:9.1.2-alpine3.24", false},
+		{"different variants", "image: valkey:9.1.1-alpine3.24", "image: valkey:9.1.2-bookworm", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, ok := resolveImageLine(tt.ours, tt.theirs)
+			if ok != tt.resolved || ok && result != tt.theirs {
+				t.Fatalf("resolveImageLine returned %q, %t", result, ok)
+			}
+		})
 	}
 }
